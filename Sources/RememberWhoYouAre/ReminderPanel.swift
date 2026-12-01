@@ -30,7 +30,7 @@ final class ReminderPanel {
     var isVisible: Bool { panel?.isVisible == true }
 
     func show(model: AppModel) {
-        if let panel { panel.makeKeyAndOrderFront(nil); return }
+        if panel != nil { return }
 
         let panel = FloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 440, height: 400),

@@ -6,6 +6,7 @@ import RWYACore
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var state: AgentState = .idle
+    @Published private(set) var statusLine = "No agent running. Enjoy the silence."
     @Published private(set) var problem: Problem?
     @Published private(set) var skipCount = 0
     @Published private(set) var reminderDue = false
@@ -49,6 +50,7 @@ final class AppModel: ObservableObject {
     private var picker = ProblemPicker()
     private var done: Set<String>
     private var timer: Timer?
+    private var sampling = false
     private let source: ProcessSource = PSProcessSource()
     private let reminderPanel = ReminderPanel()
     private var clock: ReminderClock
@@ -186,18 +188,32 @@ final class AppModel: ObservableObject {
         return "Remember? \(problem.title)"
     }
 
-    var statusLine: String {
+    private func statusLine(for state: AgentState, now: Date) -> String {
         switch state {
         case .idle: return "No agent running. Enjoy the silence."
         case .working(let agent, let since):
-            let mins = max(Int(Date().timeIntervalSince(since) / 60), 0)
+            let mins = max(Int(now.timeIntervalSince(since) / 60), 0)
             return "\(agent.rawValue) has been working for \(mins) min."
         }
     }
 
     private func tick() {
+        guard !sampling else { return }
+        sampling = true
+        let source = source
+        Task { [weak self] in
+            let samples = await Task.detached { source.snapshot() }.value
+            self?.finishTick(samples: samples)
+        }
+    }
+
+    private func finishTick(samples: [ProcessSample]) {
+        sampling = false
         let now = Date()
-        state = detector.ingest(source.snapshot())
+        let nextState = detector.ingest(samples, now: now)
+        if nextState != state { state = nextState }
+        let nextStatusLine = statusLine(for: nextState, now: now)
+        if nextStatusLine != statusLine { statusLine = nextStatusLine }
         refreshToday(now: now) // also catches midnight rolling over
         var since: Date?
         if case .working(_, let s) = state { since = s }
@@ -206,13 +222,13 @@ final class AppModel: ObservableObject {
             ? Streak.warningInterval(at: now, warnFromHour: streakWarnFromHour) : nil
         if let reason = clock.evaluate(now: now, agentWorkingSince: since, goalMet: goalMet,
                                        streakWarning: streakWarning) {
-            reminderDue = true
+            if !reminderDue { reminderDue = true }
             nagReason = reason
             nag()
         }
         syncSnooze()
         if goalMet || isSnoozed || (nagReason == .agent && since == nil) {
-            reminderDue = false
+            if reminderDue { reminderDue = false }
             nagReason = nil
         }
     }
@@ -235,7 +251,8 @@ final class AppModel: ObservableObject {
 
     private func syncSnooze() {
         if snoozedUntil != clock.snoozedUntil { snoozedUntil = clock.snoozedUntil }
-        snoozedUntilStored = snoozedUntil?.timeIntervalSince1970 ?? 0
+        let stored = snoozedUntil?.timeIntervalSince1970 ?? 0
+        if snoozedUntilStored != stored { snoozedUntilStored = stored }
     }
 
     enum SnoozeLength: CaseIterable, Identifiable {
@@ -260,7 +277,7 @@ final class AppModel: ObservableObject {
         }
         clock.snooze(until: until)
         syncSnooze()
-        reminderDue = false
+        if reminderDue { reminderDue = false }
         nagReason = nil
         reminderPanel.dismiss()
     }
@@ -305,7 +322,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(log.days, forKey: "dailyLog")
         refreshToday()
         clock.noteActivity(at: Date())
-        reminderDue = false
+        if reminderDue { reminderDue = false }
         nagReason = nil
         skipCount = 0
         advance()
